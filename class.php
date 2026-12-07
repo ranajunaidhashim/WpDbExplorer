@@ -24,27 +24,191 @@ function dbe_identifier(string $name): string
     return '`' . str_replace('`', '``', $name) . '`';
 }
 
+function dbe_manual_config(array $source): array
+{
+    $config = [];
+    foreach (['host', 'port', 'database', 'username', 'password', 'socket'] as $name) {
+        if (isset($source['db_' . $name]) && !is_string($source['db_' . $name])) {
+            throw new RuntimeException('Enter database settings as text fields.');
+        }
+        $value = dbe_input($source, 'db_' . $name, $name === 'host' ? 'localhost' : ($name === 'port' ? '3306' : ''));
+        $config[$name] = $name === 'password' ? $value : trim($value);
+    }
+    foreach (['host', 'database', 'socket'] as $name) {
+        if (preg_match('/[;\x00-\x1f\x7f]/', $config[$name])) {
+            throw new RuntimeException('The database ' . $name . ' cannot contain semicolons or control characters.');
+        }
+    }
+    if ($config['host'] === '' || $config['database'] === '' || $config['username'] === '') {
+        throw new RuntimeException('Enter the database host, database name, and username.');
+    }
+    if (!ctype_digit($config['port']) || (int) $config['port'] < 1 || (int) $config['port'] > 65535) {
+        throw new RuntimeException('Enter a database port between 1 and 65535.');
+    }
+    $config['port'] = (int) $config['port'];
+    return $config;
+}
+
+function dbe_save_connection(?array $config): void
+{
+    if (session_status() !== PHP_SESSION_ACTIVE && !session_start()) {
+        throw new RuntimeException('Could not save the database connection in your session.');
+    }
+    unset($_SESSION['dbe_db_config'], $_SESSION['dbe_terminal_result']);
+    if ($config !== null) {
+        $_SESSION['dbe_db_config'] = $config;
+    }
+    // Old row references and forms must not carry over to another database.
+    $_SESSION['dbe_secret'] = bin2hex(random_bytes(32));
+    $_SESSION['dbe_auth'] = hash_hmac('sha256', DBE_PASSWORD_HASH, $_SESSION['dbe_secret']);
+    session_write_close();
+}
+
+final class DbeMysqlDatabase
+{
+    public $dbname;
+    public $prefix = '';
+    public $last_error = '';
+    private $pdo = null;
+    private $mysqli = null;
+
+    public function __construct(array $config)
+    {
+        $this->dbname = $config['database'];
+        try {
+            if (class_exists('PDO') && in_array('mysql', PDO::getAvailableDrivers(), true)) {
+                $endpoint = $config['socket'] !== '' ? 'unix_socket=' . $config['socket']
+                    : 'host=' . $config['host'] . ';port=' . $config['port'];
+                $this->pdo = new PDO('mysql:' . $endpoint . ';dbname=' . $config['database'] . ';charset=utf8mb4',
+                    $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                        PDO::ATTR_EMULATE_PREPARES => false, PDO::ATTR_STRINGIFY_FETCHES => true, PDO::ATTR_TIMEOUT => 5]);
+            } elseif (class_exists('mysqli')) {
+                $this->mysqli = mysqli_init();
+                $this->mysqli->options(MYSQLI_OPT_CONNECT_TIMEOUT, 5);
+                if (!@$this->mysqli->real_connect($config['host'], $config['username'], $config['password'],
+                    $config['database'], $config['port'], $config['socket'] !== '' ? $config['socket'] : null)) {
+                    throw new RuntimeException('Connection failed.');
+                }
+                if (!$this->mysqli->set_charset('utf8mb4')) {
+                    throw new RuntimeException('Character set initialization failed.');
+                }
+            } else {
+                throw new LogicException('Manual MySQL connections require the PHP pdo_mysql or mysqli extension.');
+            }
+        } catch (LogicException $exception) {
+            throw $exception;
+        } catch (Throwable $exception) {
+            // Driver errors can include connection details. Never echo the raw error.
+            throw new RuntimeException('Could not connect to MySQL. Check the host, port or socket, database name, username, password, and database-account permissions.');
+        }
+    }
+
+    public function suppress_errors(bool $suppress): void {}
+
+    public function esc_like(string $value): string
+    {
+        return addcslashes($value, '_%\\');
+    }
+
+    public function prepare(string $sql, string $value): string
+    {
+        $position = strrpos($sql, '%s');
+        if ($position === false) {
+            throw new RuntimeException('A value placeholder is required.');
+        }
+        // Hex encodes the value, then explicitly restores text semantics for LIKE
+        // and text columns, regardless of SQL quote/backslash modes.
+        return substr_replace($sql, "CONVERT(X'" . bin2hex($value) . "' USING utf8mb4)", $position, 2);
+    }
+
+    public function get_results(string $sql, $format = null)
+    {
+        $this->last_error = '';
+        try {
+            if ($this->pdo !== null) {
+                return $this->pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+            }
+            $result = @$this->mysqli->query($sql);
+            if ($result === false) {
+                throw new RuntimeException('Query failed.');
+            }
+            $rows = [];
+            while ($row = $result->fetch_assoc()) {
+                $rows[] = $row;
+            }
+            $result->free();
+            return $rows;
+        } catch (Throwable $exception) {
+            $this->last_error = 'Database query failed.';
+            return null;
+        }
+    }
+
+    public function query(string $sql)
+    {
+        $this->last_error = '';
+        try {
+            if ($this->pdo !== null) {
+                return $this->pdo->exec($sql);
+            }
+            if (@$this->mysqli->query($sql) === false) {
+                throw new RuntimeException('Query failed.');
+            }
+            return $this->mysqli->affected_rows;
+        } catch (Throwable $exception) {
+            $this->last_error = 'Database change failed.';
+            return false;
+        }
+    }
+}
+
+function dbe_connection_page(string $message = '', array $values = []): void
+{
+    http_response_code(200);
+    header('Content-Type: text/html; charset=UTF-8');
+    ?>
+    <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Database connection · Database Explorer</title>
+    <style>body{background:#f3f6fa;color:#172b42;font:15px/1.5 system-ui;margin:0;padding:32px 16px}main{max-width:650px;margin:auto;background:white;border:1px solid #dbe3ec;border-radius:12px;padding:28px}h1{margin-top:0}p{color:#607086}form{display:grid;gap:14px}label{display:grid;gap:5px}input,button,.button{box-sizing:border-box;font:inherit;border-radius:7px;padding:10px 12px}input{width:100%;border:1px solid #c6d1de}button,.button{background:#176956;color:white;border:0;cursor:pointer;text-decoration:none}.actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.grid{display:grid;grid-template-columns:2fr 1fr;gap:14px}.message{background:#fff5e6;padding:12px;border-radius:7px;color:#754d16}.secondary{background:#e9eef4;color:#172b42}.foot{margin-top:22px}</style></head><body><main>
+    <h1>Connect to a database</h1><p>Enter MySQL or MariaDB settings manually. WordPress is optional for this connection.</p>
+    <?php if ($message !== ''): ?><p class="message" role="alert"><?= dbe_h($message) ?></p><?php endif ?>
+    <form method="post" action="<?= dbe_h(dbe_url(['tool' => 'connection'])) ?>" autocomplete="off">
+        <input type="hidden" name="action" value="connect_manual"><input type="hidden" name="_wpnonce" value="<?= dbe_h(dbe_csrf('dbe:connection')) ?>">
+        <div class="grid"><label>Database host<input name="db_host" value="<?= dbe_h($values['host'] ?? 'localhost') ?>" placeholder="localhost or 127.0.0.1" required></label><label>Port<input name="db_port" type="number" min="1" max="65535" value="<?= dbe_h($values['port'] ?? '3306') ?>" required></label></div>
+        <label>Database name<input name="db_database" value="<?= dbe_h($values['database'] ?? '') ?>" required></label>
+        <label>Database username<input name="db_username" value="<?= dbe_h($values['username'] ?? '') ?>" autocomplete="off" required></label>
+        <label>Database password<input name="db_password" type="password" autocomplete="new-password"></label>
+        <label>Unix socket (optional)<input name="db_socket" value="<?= dbe_h($values['socket'] ?? '') ?>" placeholder="Leave blank to use the host and port"></label>
+        <p>Credentials stay in your server-side explorer session until you lock the explorer or switch connections. Re-enter the password when reconnecting; leaving it blank uses an empty password.</p>
+        <div class="actions"><button type="submit">Connect</button><a href="<?= dbe_h(dbe_url()) ?>">Back to explorer</a></div>
+    </form>
+    <form method="post" action="<?= dbe_h(dbe_url(['tool' => 'connection'])) ?>" class="foot"><input type="hidden" name="action" value="use_automatic"><input type="hidden" name="_wpnonce" value="<?= dbe_h(dbe_csrf('dbe:connection')) ?>"><button class="secondary" type="submit">Clear manual settings / retry WordPress detection</button></form>
+    <form method="post" action="<?= dbe_h(dbe_url()) ?>" class="foot"><input type="hidden" name="action" value="logout"><input type="hidden" name="_wpnonce" value="<?= dbe_h(dbe_csrf('logout')) ?>"><button class="secondary" type="submit">Lock explorer</button></form>
+    <?php dbe_delete_file_form('foot'); ?>
+    </main></body></html>
+    <?php
+    exit;
+}
+
 function dbe_find_wordpress(string $start, string $explicit = ''): ?string
 {
-    if ($explicit !== '') {
-        $file = rtrim($explicit, '/\\') . '/wp-load.php';
-        return is_readable($file) ? $file : null;
-    }
-    $directory = $start;
-    // Also supports deployment inside a WordPress subdirectory or plugin folder.
-    while (true) {
-        $file = $directory . '/wp-load.php';
-        if (is_readable($file)) {
+    // PHP enforces open_basedir and resolves symlinks here. An inaccessible
+    // parent ends discovery instead of probing its files or emitting warnings.
+    $directory = @realpath($explicit !== '' ? $explicit : $start);
+    while ($directory !== false) {
+        $file = rtrim($directory, '/\\') . '/wp-load.php';
+        if (@is_file($file) && @is_readable($file)) {
             return $file;
+        }
+        if ($explicit !== '') {
+            break;
         }
         $parent = dirname($directory);
         if ($parent === $directory) {
             break;
         }
-        $directory = $parent;
+        $directory = @realpath($parent);
     }
-    $file = '/var/www/elisspa/wp-load.php';
-    return is_readable($file) ? $file : null;
+    return null;
 }
 
 function dbe_url(array $params = []): string
@@ -158,6 +322,51 @@ function dbe_fail(string $message, int $status = 500): void
     echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">';
     echo '<title>Database Explorer</title><body style="font:16px system-ui;max-width:700px;margin:10vh auto;padding:24px">';
     echo '<h1>Database Explorer</h1><p>' . dbe_h($message) . '</p></body></html>';
+    exit;
+}
+
+function dbe_delete_file_form(string $class = ''): void
+{
+    ?>
+    <form method="post" action="<?= dbe_h(dbe_url()) ?>" class="<?= dbe_h($class) ?>" onsubmit="return confirm('Permanently delete this explorer PHP file from the server?');">
+        <input type="hidden" name="action" value="delete_file"><input type="hidden" name="_wpnonce" value="<?= dbe_h(dbe_csrf('dbe:delete-file')) ?>">
+        <button type="submit" style="background:#a92e38;color:white;border-color:#a92e38">Delete this file</button>
+    </form>
+    <?php
+}
+
+function dbe_handle_file_deletion(): void
+{
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' || dbe_input($_POST, 'action') !== 'delete_file') {
+        return;
+    }
+    if (!dbe_verify_csrf(dbe_input($_POST, '_wpnonce'), 'dbe:delete-file')) {
+        dbe_fail('Your deletion form expired. Reload the explorer and try again.', 403);
+    }
+    if (!function_exists('unlink')) {
+        dbe_fail('The server has disabled PHP file deletion. Remove this PHP file using your file manager.', 500);
+    }
+    if (session_status() !== PHP_SESSION_ACTIVE && !session_start()) {
+        dbe_fail('Could not open the explorer session for cleanup. The PHP file has not been deleted.', 500);
+    }
+    // Never accept a deletion path from a request. Only the executing script is removed.
+    if (function_exists('opcache_invalidate')) {
+        @opcache_invalidate(__FILE__, true);
+    }
+    if (!@unlink(__FILE__)) {
+        session_write_close();
+        dbe_fail('The server could not delete this explorer file. Check write permissions on its containing directory, or remove it using your file manager.', 500);
+    }
+    $_SESSION = [];
+    $cookie = session_get_cookie_params();
+    setcookie(session_name(), '', ['expires' => time() - 3600, 'path' => $cookie['path'],
+        'domain' => $cookie['domain'], 'secure' => $cookie['secure'], 'httponly' => true,
+        'samesite' => $cookie['samesite'] ?? 'Strict']);
+    session_destroy();
+    header('Content-Type: text/html; charset=UTF-8');
+    echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">';
+    echo '<title>Explorer file deleted</title><body style="font:16px system-ui;max-width:650px;margin:10vh auto;padding:24px">';
+    echo '<h1>Explorer file deleted</h1><p>This PHP file was removed from the server. The explorer session and its saved database settings have been cleared.</p></body></html>';
     exit;
 }
 
@@ -600,30 +809,107 @@ header('Cache-Control: no-store, private, max-age=0');
 header("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
 
 dbe_authenticate();
+dbe_handle_file_deletion();
 
 $dbeGet = $_GET;
 $dbePost = $_POST; // Keep raw form values before a full WordPress bootstrap applies magic quotes.
 $isPost = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
 $tool = dbe_input($dbeGet, 'tool', 'database');
-$tool = in_array($tool, ['database', 'terminal', 'admin'], true) ? $tool : 'database';
+$tool = in_array($tool, ['database', 'terminal', 'admin', 'connection'], true) ? $tool : 'database';
 $creatingAdmin = $isPost && $tool === 'admin' && dbe_input($dbePost, 'action') === 'create_admin'
     && dbe_verify_csrf(dbe_input($dbePost, '_wpnonce'), 'dbe:create-admin');
 
 $wordpress = dbe_find_wordpress(__DIR__, DBE_WP_ROOT);
-if ($wordpress === null) {
-    dbe_fail('WordPress was not found. Place class.php beside your website’s wp-load.php (for example /var/www/elisspa/class.php), or set DBE_WP_ROOT at the top of this file to your WordPress directory.');
+$manualConfig = isset($_SESSION['dbe_db_config']) && is_array($_SESSION['dbe_db_config']) ? $_SESSION['dbe_db_config'] : null;
+$manualMode = $manualConfig !== null;
+if ($tool === 'connection') {
+    $connectionMessage = '';
+    $connectionValues = $manualConfig ?? [];
+    if ($isPost) {
+        foreach (['host', 'port', 'database', 'username', 'socket'] as $name) {
+            $connectionValues[$name] = dbe_input($dbePost, 'db_' . $name, (string) ($connectionValues[$name] ?? ''));
+        }
+        try {
+            if (!dbe_verify_csrf(dbe_input($dbePost, '_wpnonce'), 'dbe:connection')) {
+                throw new RuntimeException('Your connection form expired. Reload and try again.');
+            }
+            if (dbe_input($dbePost, 'action') === 'use_automatic') {
+                dbe_save_connection(null);
+                dbe_redirect(dbe_url());
+            }
+            if (dbe_input($dbePost, 'action') !== 'connect_manual') {
+                throw new RuntimeException('Unknown connection action.');
+            }
+            $config = dbe_manual_config($dbePost);
+            $candidate = new DbeMysqlDatabase($config);
+            if (!is_array($candidate->get_results('SHOW FULL TABLES'))) {
+                throw new RuntimeException('Connected, but database tables could not be listed. Check the database name and account permissions.');
+            }
+            dbe_save_connection($config);
+            dbe_redirect(dbe_url());
+        } catch (Throwable $exception) {
+            $connectionMessage = $exception->getMessage();
+        }
+    }
+    dbe_connection_page($connectionMessage, $connectionValues);
 }
-// WordPress loads wp-config.php, including dynamic/environment-based credentials.
-if (!defined('WP_USE_THEMES')) {
-    define('WP_USE_THEMES', false);
+if ($manualMode) {
+    try {
+        $wpdb = new DbeMysqlDatabase($manualConfig);
+        $initialTables = $wpdb->get_results('SHOW FULL TABLES');
+        if (!is_array($initialTables)) {
+            throw new RuntimeException('The saved connection cannot list database tables. Check the database settings and permissions.');
+        }
+    } catch (Throwable $exception) {
+        dbe_connection_page($exception->getMessage(), $manualConfig);
+    }
+} else {
+    if ($wordpress === null) {
+        dbe_connection_page('No readable WordPress configuration was found. Enter the database settings below to connect manually.');
+    }
+    // Some WordPress database failures exit instead of throwing. Buffer bootstrap
+    // output and provide the same manual form from shutdown in that case.
+    $dbeBootstrapPending = true;
+    $dbeBootstrapLevel = ob_get_level();
+    ob_start();
+    register_shutdown_function(function () use (&$dbeBootstrapPending, $dbeBootstrapLevel): void {
+        if ($dbeBootstrapPending) {
+            while (ob_get_level() > $dbeBootstrapLevel) {
+                ob_end_clean();
+            }
+            dbe_connection_page('Automatic WordPress initialization or database connection failed. Enter database settings manually, or correct the website configuration and retry automatic detection.');
+        }
+    });
+    try {
+        if (!defined('WP_USE_THEMES')) {
+            define('WP_USE_THEMES', false);
+        }
+        if (!defined('SHORTINIT')) {
+            define('SHORTINIT', !$creatingAdmin);
+        }
+        require_once $wordpress;
+        if (!isset($wpdb) || !is_object($wpdb)) {
+            throw new RuntimeException('WordPress did not initialize a database connection.');
+        }
+        $wpdb->suppress_errors(true);
+        $initialTables = dbe_query('SHOW FULL TABLES');
+    } catch (Throwable $exception) {
+        $dbeBootstrapPending = false;
+        while (ob_get_level() > $dbeBootstrapLevel) {
+            ob_end_clean();
+        }
+        dbe_connection_page('Automatic WordPress initialization or database connection failed. Enter the database settings manually to continue.');
+    }
+    $dbeBootstrapPending = false;
+    while (ob_get_level() > $dbeBootstrapLevel) {
+        ob_end_clean();
+    }
 }
-if (!defined('SHORTINIT')) {
-    define('SHORTINIT', !$creatingAdmin); // Only account creation needs the full WordPress user API.
+if (!defined('ARRAY_A')) {
+    define('ARRAY_A', 'ARRAY_A');
 }
-require_once $wordpress;
-if (!isset($wpdb)) {
-    dbe_fail('WordPress did not initialize correctly. Check the WordPress installation.');
-}
+$isWordPressConnection = !$manualMode;
+$applicationDirectory = $wordpress !== null ? dirname($wordpress) : __DIR__;
 $wpdb->suppress_errors(true);
 $table = $tool === 'database' ? dbe_input($dbeGet, 'table') : '';
 $view = dbe_input($dbeGet, 'view', 'browse');
@@ -639,7 +925,7 @@ $error = '';
 $notice = '';
 $terminalResult = null;
 $terminalCommand = dbe_input($dbePost, 'command');
-$terminalDirectory = dbe_input($dbePost, 'directory', dirname($wordpress));
+$terminalDirectory = dbe_input($dbePost, 'directory', $applicationDirectory);
 $row = null;
 $total = 0;
 $pages = 1;
@@ -663,18 +949,21 @@ try {
             throw new RuntimeException('Your form expired. Reload the page and try again.');
         }
         if ($tool === 'terminal' && $action === 'run_command') {
-            $terminalDirectory = dbe_terminal_directory($terminalDirectory, dirname($wordpress));
+            $terminalDirectory = dbe_terminal_directory($terminalDirectory, $applicationDirectory);
             $terminalResult = dbe_run_command($terminalCommand, $terminalDirectory);
             dbe_terminal_flash(['command' => $terminalCommand, 'directory' => $terminalDirectory, 'result' => $terminalResult]);
             dbe_redirect(dbe_url(['tool' => 'terminal']));
         } elseif ($tool === 'admin' && $action === 'create_admin') {
+            if (!$isWordPressConnection) {
+                throw new RuntimeException('WordPress administrator creation requires an automatic WordPress connection. It is unavailable for a manually selected database.');
+            }
             dbe_create_admin($dbePost);
             dbe_redirect(dbe_url(['tool' => 'admin', 'saved' => 'admin_created']));
         } else {
             throw new RuntimeException('This action is not available in the selected tool.');
         }
     }
-    foreach (dbe_query('SHOW FULL TABLES') as $entry) {
+    foreach ($initialTables as $entry) {
         $entry = array_values($entry);
         $tables[$entry[0]] = $entry[1];
     }
@@ -765,7 +1054,7 @@ try {
 $savedNotices = ['insert' => 'Row created.', 'update' => 'Save completed.', 'delete' => 'Row deleted.',
     'admin_created' => 'A new WordPress administrator was created. Sign in to wp-admin with the username or email and password you entered. Existing accounts were not changed.'];
 $notice = $error === '' ? ($savedNotices[dbe_input($dbeGet, 'saved')] ?? '') : '';
-$databaseName = isset($wpdb->dbname) ? $wpdb->dbname : (defined('DB_NAME') ? DB_NAME : 'WordPress database');
+$databaseName = isset($wpdb->dbname) ? $wpdb->dbname : (defined('DB_NAME') ? DB_NAME : 'Database');
 $nonce = $table !== '' ? dbe_csrf('dbe:' . $table) : '';
 $formVisible = $table !== '' && $columns && ($view === 'insert' || ($view === 'edit' && $row !== null));
 ?>
@@ -785,7 +1074,7 @@ $formVisible = $table !== '' && $columns && ($view === 'insert' || ($view === 'e
 <body>
 <header>
     <a class="brand" href="<?= dbe_h(dbe_url()) ?>">▤ Database Explorer</a>
-    <div class="actions"><span class="status">Password protected session</span><form method="post" action="<?= dbe_h(dbe_url()) ?>"><input type="hidden" name="action" value="logout"><input type="hidden" name="_wpnonce" value="<?= dbe_h(dbe_csrf('logout')) ?>"><button type="submit">Lock explorer</button></form></div>
+    <div class="actions"><span class="status">Password protected session</span><form method="post" action="<?= dbe_h(dbe_url()) ?>"><input type="hidden" name="action" value="logout"><input type="hidden" name="_wpnonce" value="<?= dbe_h(dbe_csrf('logout')) ?>"><button type="submit">Lock explorer</button></form><?php dbe_delete_file_form(); ?></div>
 </header>
 <div class="layout">
 <aside>
@@ -801,7 +1090,7 @@ $formVisible = $table !== '' && $columns && ($view === 'insert' || ($view === 'e
     <p id="no-tables" class="muted" hidden>No matching tables.</p>
 </aside>
 <main>
-    <div class="tool-tabs" aria-label="Explorer tools"><a class="button<?= $tool === 'database' ? ' active' : '' ?>" href="<?= dbe_h(dbe_url()) ?>">Database</a><a class="button<?= $tool === 'terminal' ? ' active' : '' ?>" href="<?= dbe_h(dbe_url(['tool' => 'terminal'])) ?>">Terminal</a><a class="button<?= $tool === 'admin' ? ' active' : '' ?>" href="<?= dbe_h(dbe_url(['tool' => 'admin'])) ?>">Create WordPress admin</a></div>
+    <div class="tool-tabs" aria-label="Explorer tools"><a class="button<?= $tool === 'database' ? ' active' : '' ?>" href="<?= dbe_h(dbe_url()) ?>">Database</a><a class="button<?= $tool === 'terminal' ? ' active' : '' ?>" href="<?= dbe_h(dbe_url(['tool' => 'terminal'])) ?>">Terminal</a><?php if ($isWordPressConnection): ?><a class="button<?= $tool === 'admin' ? ' active' : '' ?>" href="<?= dbe_h(dbe_url(['tool' => 'admin'])) ?>">Create WordPress admin</a><?php endif ?><a class="button" href="<?= dbe_h(dbe_url(['tool' => 'connection'])) ?>">Connection settings</a></div>
     <?php if ($error !== ''): ?><div class="message error" role="alert"><?= dbe_h($error) ?></div><?php endif ?>
     <?php if ($notice !== ''): ?><div class="message success" role="status"><?= dbe_h($notice) ?></div><?php endif ?>
     <?php if ($tool === 'terminal'): ?>
@@ -819,6 +1108,8 @@ $formVisible = $table !== '' && $columns && ($view === 'insert' || ($view === 'e
         <pre class="terminal-output" aria-live="polite"><?= dbe_h($terminalResult['output'] !== '' ? $terminalResult['output'] : '(no output)') ?></pre>
         <?php endif ?>
     </section>
+    <?php elseif ($tool === 'admin' && !$isWordPressConnection): ?>
+    <h1>WordPress administrator creation unavailable</h1><div class="message info">This is a manual database connection. Creating a WordPress administrator requires an automatic connection to a WordPress installation. Custom applications use their own account schemas and login systems.</div>
     <?php elseif ($tool === 'admin'): ?>
     <div class="eyebrow">WordPress account recovery</div><h1>Create a new administrator</h1>
     <p class="muted">Create a separate administrator for this WordPress site. Choose a new username and an email that is not already registered. This form does not reset or replace existing accounts.</p>
@@ -835,13 +1126,13 @@ $formVisible = $table !== '' && $columns && ($view === 'insert' || ($view === 'e
     </section>
     <section class="panel"><h2>Sign in afterward</h2><p>Open your website's <code>wp-admin</code> page and enter the new username or email and the password you chose. Existing passwords are stored as one-way hashes and cannot be decrypted from this file.</p></section>
     <?php elseif ($table === ''): ?>
-    <div class="eyebrow">Your WordPress data</div>
+    <div class="eyebrow"><?= $isWordPressConnection ? 'Your WordPress data' : 'Your database' ?></div>
     <h1>Explore your database</h1>
     <p class="muted">Choose a table to browse its rows, make changes, or download a spreadsheet.</p>
     <div class="metrics">
         <div class="panel metric"><span class="muted">Tables &amp; views</span><strong><?= count($tables) ?></strong>Available in this database</div>
-        <div class="panel metric"><span class="muted">WordPress prefix</span><strong><?= dbe_h($wpdb->prefix) ?></strong>All database tables are included</div>
-        <div class="panel metric"><span class="muted">Connection</span><strong style="font-size:22px">WordPress config</strong>Credentials loaded automatically</div>
+        <div class="panel metric"><span class="muted"><?= $isWordPressConnection ? 'WordPress prefix' : 'Database engine' ?></span><strong><?= $isWordPressConnection ? dbe_h($wpdb->prefix) : 'MySQL / MariaDB' ?></strong>All database tables are included</div>
+        <div class="panel metric"><span class="muted">Connection</span><strong style="font-size:22px"><?= $isWordPressConnection ? 'WordPress config' : 'Manual settings' ?></strong><?= $isWordPressConnection ? 'Credentials loaded automatically' : 'Credentials kept in this explorer session' ?></div>
     </div>
     <div class="table-cards">
         <?php foreach ($tables as $name => $type): ?>
@@ -946,7 +1237,8 @@ document.querySelectorAll('[data-mode]').forEach(select => {
     sync();
 });
 document.querySelectorAll('form[method="post"]').forEach(form => {
-    form.addEventListener('submit', () => {
+    form.addEventListener('submit', event => {
+        if (event.defaultPrevented) return;
         if (form.querySelector('input[name="action"]').value === 'export') return;
         form.querySelectorAll('button[type="submit"]').forEach(button => { button.disabled = true; });
     });
